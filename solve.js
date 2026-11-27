@@ -301,3 +301,217 @@ export function opsToUnifiedDiff(ops, options = {}) {
 export function toUnifiedDiff(oldLines, newLines, options = {}) {
   return opsToUnifiedDiff(diffLines(oldLines, newLines), options);
 }
+
+/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
+function tokenize(text) {
+  const parts = text.split('\n');
+  const lines = [];
+  const last = parts.length - 1;
+  for (let i = 0; i < last; i++) lines.push(`${parts[i]}\n`);
+  if (parts[last] !== '') lines.push(parts[last]);
+  return lines;
+}
+
+/**
+ * makefun-diff 1.0.0's answer for one case's input { old, new }: its patch
+ * as one JSON string. Tokenizes exactly like the reference (lines keep
+ * their "\n"; a last line without one is a line too), diffs with diffLines,
+ * and renders the reference's patch format: header line, "@ os ol ns nl"
+ * hunks with 3 kept lines of context, runs at most 6 kept lines apart
+ * sharing a hunk, deletions before insertions in each run, "%" after a
+ * line with no trailing newline, identical texts as the header alone.
+ * @param {{ old: string, new: string }} input
+ * @returns {string}
+ */
+/**
+ * The edit-script runs of the middle slice, by makefun-diff 1.0.0's own
+ * rule (vendor/makefun-diff/index.js): Myers's greedy search, d = 0, 1, ...
+ * and each diagonal k = x - y from -d to d in steps of 2; the furthest
+ * point on k is one old line past the (d-1)-point on k-1 (a deletion) or
+ * one new line past the (d-1)-point on k+1 (an insertion), whichever lies
+ * further into the old text, the deletion when both reach the same point;
+ * a move past the end of either text is no candidate; from that point the
+ * path follows every run of equal lines as far as it goes; the first path
+ * to reach both ends is the script. This is a faithful port of the
+ * reference's editRuns, with the path history kept as backpointers into
+ * the per-depth furthest-point arrays instead of linked path objects, so
+ * it runs in O(D^2/2) tight-loop steps with O(D^2/2) small ints of memory.
+ * @param {string[]} a old lines (middle slice)
+ * @param {string[]} b new lines (middle slice)
+ * @returns {{ kind: string, count: number }[]} runs in order ('=', '-', '+')
+ */
+function editRunsFast(a, b) {
+  const N = a.length;
+  const M = b.length;
+  if (N === 0 && M === 0) return [];
+  const maxEdit = N + M;
+  // Vs[d] is an Int32Array(2d+1), index k+d: furthest old lines consumed
+  // on diagonal k after the snake, or -1 when the diagonal is unreached.
+  const Vs = [];
+  let v0 = new Int32Array(1);
+  let x = 0;
+  let y = 0;
+  while (x < N && y < M && a[x] === b[y]) {
+    x++;
+    y++;
+  }
+  v0[0] = x;
+  Vs.push(v0);
+  let D = x >= N && y >= M ? 0 : -1;
+  for (let d = 1; d <= maxEdit && D < 0; d++) {
+    const vd = new Int32Array(2 * d + 1).fill(-1);
+    const vp = Vs[d - 1];
+    for (let k = -d; k <= d; k += 2) {
+      const delX = k - 1 >= -(d - 1) && k - 1 <= d - 1 ? vp[k - 1 + (d - 1)] : -1;
+      const insX = k + 1 >= -(d - 1) && k + 1 <= d - 1 ? vp[k + 1 + (d - 1)] : -1;
+      const canRemove = delX >= 0 && delX < N;
+      const canAdd = insX >= 0 && insX < M + k + 1;
+      if (!canRemove && !canAdd) continue;
+      let nx;
+      if (canRemove && (!canAdd || delX + 1 >= insX)) nx = delX + 1;
+      else nx = insX;
+      let ny = nx - k;
+      while (nx < N && ny < M && a[nx] === b[ny]) {
+        nx++;
+        ny++;
+      }
+      vd[k + d] = nx;
+      if (nx >= N && ny >= M) {
+        D = d;
+        break;
+      }
+    }
+    Vs.push(vd);
+  }
+  if (D < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
+  // Backtrack from (D, N-M): undo each depth's snake, then its edit move.
+  const moves = [];
+  let k = N - M;
+  let cx = N;
+  let cy = M;
+  for (let d = D; d > 0; d--) {
+    const vp = Vs[d - 1];
+    const delX = k - 1 >= -(d - 1) && k - 1 <= d - 1 ? vp[k - 1 + (d - 1)] : -1;
+    const insX = k + 1 >= -(d - 1) && k + 1 <= d - 1 ? vp[k + 1 + (d - 1)] : -1;
+    const canRemove = delX >= 0 && delX < N;
+    const canAdd = insX >= 0 && insX < M + k + 1;
+    const isDelete = canRemove && (!canAdd || delX + 1 >= insX);
+    const xm = isDelete ? delX + 1 : insX;
+    const ym = xm - k;
+    while (cx > xm) {
+      moves.push('=');
+      cx--;
+      cy--;
+    }
+    if (isDelete) {
+      moves.push('-');
+      cx = delX;
+      cy = delX - (k - 1);
+      k = k - 1;
+    } else {
+      moves.push('+');
+      cx = insX;
+      cy = insX - (k + 1);
+      k = k + 1;
+    }
+  }
+  while (cx > 0) {
+    moves.push('=');
+    cx--;
+    cy--;
+  }
+  moves.reverse();
+  const runs = [];
+  for (const mv of moves) {
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last.kind === mv) last.count += 1;
+    else runs.push({ kind: mv, count: 1 });
+  }
+  return runs;
+}
+
+/**
+ * makefun-diff 1.0.0's answer for one case's input { old, new }: its patch
+ * as one JSON string. Tokenizes exactly like the reference (lines keep
+ * their "\n"; a last line without one is a line too), trims the common
+ * prefix then the common suffix of what is left, runs the reference's own
+ * greedy search between them, and renders the reference's patch format:
+ * header line, "@ os ol ns nl" hunks with 3 kept lines of context, runs
+ * at most 6 kept lines apart sharing a hunk, deletions before insertions
+ * in each run, "%" after a line with no trailing newline, identical texts
+ * as the header alone.
+ * @param {{ old: string, new: string }} input
+ * @returns {string}
+ */
+export function run(input) {
+  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
+    throw new TypeError('makefun-diff: the input is { old, new }, two strings');
+  }
+  const a = tokenize(input.old);
+  const b = tokenize(input.new);
+  const n = a.length;
+  const m = b.length;
+  let prefix = 0;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  const runs = [];
+  if (prefix > 0) runs.push({ kind: '=', count: prefix });
+  runs.push(...editRunsFast(a.slice(prefix, n - suffix), b.slice(prefix, m - suffix)));
+  if (suffix > 0) runs.push({ kind: '=', count: suffix });
+  const CONTEXT = 3;
+  const changes = [];
+  let o = 0;
+  let p = 0;
+  let deleted = 0;
+  let inserted = 0;
+  for (const r of runs) {
+    if (r.kind === '=') {
+      o += r.count;
+      p += r.count;
+      continue;
+    }
+    let c = changes[changes.length - 1];
+    if (c === undefined || c.o + c.dels !== o || c.p + c.ins !== p) {
+      c = { o, p, dels: 0, ins: 0 };
+      changes.push(c);
+    }
+    if (r.kind === '-') {
+      c.dels += r.count;
+      o += r.count;
+      deleted += r.count;
+    } else {
+      c.ins += r.count;
+      p += r.count;
+      inserted += r.count;
+    }
+  }
+  const hunks = [];
+  for (const c of changes) {
+    const h = hunks[hunks.length - 1];
+    const prev = h !== undefined ? h[h.length - 1] : undefined;
+    if (prev !== undefined && c.o - (prev.o + prev.dels) <= 2 * CONTEXT) h.push(c);
+    else hunks.push([c]);
+  }
+  const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  const written = (op, line) => (line.endsWith('\n') ? `${op}${line}` : `${op}${line}\n%\n`);
+  for (const h of hunks) {
+    const first = h[0];
+    const last = h[h.length - 1];
+    const oldStart = Math.max(0, first.o - CONTEXT);
+    const newStart = first.p - (first.o - oldStart);
+    const after = Math.min(CONTEXT, n - (last.o + last.dels));
+    const oldEnd = last.o + last.dels + after;
+    const newEnd = last.p + last.ins + after;
+    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
+    let at = oldStart;
+    for (const c of h) {
+      for (; at < c.o; at++) out.push(written('=', a[at]));
+      for (let i = 0; i < c.dels; i++) out.push(written('-', a[c.o + i]));
+      for (let i = 0; i < c.ins; i++) out.push(written('+', b[c.p + i]));
+      at = c.o + c.dels;
+    }
+    for (; at < oldEnd; at++) out.push(written('=', a[at]));
+  }
+  return out.join('');
+}
